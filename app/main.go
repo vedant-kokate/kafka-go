@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 )
@@ -24,7 +25,14 @@ func main() {
 	}
 	defer conn.Close()
 
-	response := []byte{0, 0, 0, 0, 0, 0, 0, 7}
+	var requestPrefix [12]byte
+	if _, err := io.ReadFull(conn, requestPrefix[:]); err != nil {
+		fmt.Println("Error reading request header: ", err.Error())
+		os.Exit(1)
+	}
+
+	response := []byte{0, 0, 0, 0, 0, 0, 0, 0}
+	copy(response[4:], requestPrefix[8:12])
 	if _, err := conn.Write(response); err != nil {
 		fmt.Println("Error writing response: ", err.Error())
 		os.Exit(1)
