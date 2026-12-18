@@ -64,13 +64,17 @@ func handleRequests(conn net.Conn) error {
 			errorCode = 35
 		}
 
-		response := make([]byte, 4, 23)
+		response := make([]byte, 4, 30)
 		response = append(response, requestHeader[4:8]...)
 		response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
-		response = append(response, 2)
+		response = append(response, 3)
 		response = binary.BigEndian.AppendUint16(response, 18)
 		response = binary.BigEndian.AppendUint16(response, 0)
 		response = binary.BigEndian.AppendUint16(response, 4)
+		response = append(response, 0)
+		response = binary.BigEndian.AppendUint16(response, 75)
+		response = binary.BigEndian.AppendUint16(response, 0)
+		response = binary.BigEndian.AppendUint16(response, 0)
 		response = append(response, 0)
 		response = binary.BigEndian.AppendUint32(response, 0)
 		response = append(response, 0)
