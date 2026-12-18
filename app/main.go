@@ -38,9 +38,17 @@ func main() {
 		errorCode = 35
 	}
 
-	response := make([]byte, 10)
-	copy(response[4:], requestPrefix[8:12])
-	binary.BigEndian.PutUint16(response[8:], uint16(errorCode))
+	response := make([]byte, 4, 23)
+	response = append(response, requestPrefix[8:12]...)
+	response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
+	response = append(response, 2)
+	response = binary.BigEndian.AppendUint16(response, 18)
+	response = binary.BigEndian.AppendUint16(response, 0)
+	response = binary.BigEndian.AppendUint16(response, 4)
+	response = append(response, 0)
+	response = binary.BigEndian.AppendUint32(response, 0)
+	response = append(response, 0)
+	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
 	if _, err := conn.Write(response); err != nil {
 		fmt.Println("Error writing response: ", err.Error())
 		os.Exit(1)
