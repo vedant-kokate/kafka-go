@@ -26,31 +26,54 @@ func main() {
 	}
 	defer conn.Close()
 
-	var requestPrefix [12]byte
-	if _, err := io.ReadFull(conn, requestPrefix[:]); err != nil {
-		fmt.Println("Error reading request header: ", err.Error())
+	if err := handleRequests(conn); err != nil {
+		fmt.Println("Error handling requests: ", err.Error())
 		os.Exit(1)
 	}
+}
 
-	version := int16(binary.BigEndian.Uint16(requestPrefix[6:8]))
-	errorCode := int16(0)
-	if version < 0 || version > 4 {
-		errorCode = 35
-	}
+func handleRequests(conn net.Conn) error {
+	for {
+		var sizeBytes [4]byte
+		if _, err := io.ReadFull(conn, sizeBytes[:]); err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return fmt.Errorf("reading message size: %w", err)
+		}
 
-	response := make([]byte, 4, 23)
-	response = append(response, requestPrefix[8:12]...)
-	response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
-	response = append(response, 2)
-	response = binary.BigEndian.AppendUint16(response, 18)
-	response = binary.BigEndian.AppendUint16(response, 0)
-	response = binary.BigEndian.AppendUint16(response, 4)
-	response = append(response, 0)
-	response = binary.BigEndian.AppendUint32(response, 0)
-	response = append(response, 0)
-	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
-	if _, err := conn.Write(response); err != nil {
-		fmt.Println("Error writing response: ", err.Error())
-		os.Exit(1)
+		messageSize := int64(int32(binary.BigEndian.Uint32(sizeBytes[:])))
+		if messageSize < 8 {
+			return fmt.Errorf("invalid request message size: %d", messageSize)
+		}
+
+		var requestHeader [8]byte
+		if _, err := io.ReadFull(conn, requestHeader[:]); err != nil {
+			return fmt.Errorf("reading request header: %w", err)
+		}
+		if _, err := io.CopyN(io.Discard, conn, messageSize-int64(len(requestHeader))); err != nil {
+			return fmt.Errorf("reading request body: %w", err)
+		}
+
+		version := int16(binary.BigEndian.Uint16(requestHeader[2:4]))
+		errorCode := int16(0)
+		if version < 0 || version > 4 {
+			errorCode = 35
+		}
+
+		response := make([]byte, 4, 23)
+		response = append(response, requestHeader[4:8]...)
+		response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
+		response = append(response, 2)
+		response = binary.BigEndian.AppendUint16(response, 18)
+		response = binary.BigEndian.AppendUint16(response, 0)
+		response = binary.BigEndian.AppendUint16(response, 4)
+		response = append(response, 0)
+		response = binary.BigEndian.AppendUint32(response, 0)
+		response = append(response, 0)
+		binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
+		if _, err := conn.Write(response); err != nil {
+			return fmt.Errorf("writing response: %w", err)
+		}
 	}
 }
