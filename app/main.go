@@ -64,7 +64,9 @@ func handleRequests(conn net.Conn) error {
 		}
 
 		var response []byte
-		if request.apiKey == 75 {
+		if request.apiKey == 1 {
+			response = buildFetchEmptyTopicsResponse(request.correlationID)
+		} else if request.apiKey == 75 {
 			metadata, err := loadClusterMetadata(clusterMetadataLogPath)
 			if err != nil {
 				return fmt.Errorf("loading cluster metadata: %w", err)
@@ -212,6 +214,18 @@ func buildApiVersionsResponse(correlationID [4]byte, errorCode int16) []byte {
 	response = append(response, 0)
 	response = binary.BigEndian.AppendUint32(response, 0)
 	response = append(response, 0)
+	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
+	return response
+}
+
+func buildFetchEmptyTopicsResponse(correlationID [4]byte) []byte {
+	response := make([]byte, 4, 21)
+	response = append(response, correlationID[:]...)
+	response = append(response, 0)
+	response = binary.BigEndian.AppendUint32(response, 0)
+	response = binary.BigEndian.AppendUint16(response, 0)
+	response = binary.BigEndian.AppendUint32(response, 0)
+	response = append(response, 1, 0)
 	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
 	return response
 }

@@ -263,6 +263,43 @@ func TestBuildApiVersionsResponseAdvertisesFetch(t *testing.T) {
 	}
 }
 
+func TestBuildFetchEmptyTopicsResponse(t *testing.T) {
+	response := buildFetchEmptyTopicsResponse([4]byte{1, 2, 3, 4})
+	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
+		t.Fatalf("message size = %d, want %d", size, len(response)-4)
+	}
+
+	reader := bytes.NewReader(response[4:])
+	correlationID := make([]byte, 4)
+	if _, err := io.ReadFull(reader, correlationID); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(correlationID, []byte{1, 2, 3, 4}) {
+		t.Fatalf("correlation ID = %x", correlationID)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("response header tags = %d, want empty", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("throttle time = %d, want 0", got)
+	}
+	if got := readTestInt16(t, reader); got != 0 {
+		t.Fatalf("error code = %d, want 0", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("session ID = %d, want 0", got)
+	}
+	if got := readTestCompactLength(t, reader); got != 0 {
+		t.Fatalf("response topic count = %d, want 0", got)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("response tags = %d, want empty", got)
+	}
+	if reader.Len() != 0 {
+		t.Fatalf("response contains %d trailing bytes", reader.Len())
+	}
+}
+
 func readTestByte(t *testing.T, reader *bytes.Reader) byte {
 	t.Helper()
 	value, err := reader.ReadByte()
