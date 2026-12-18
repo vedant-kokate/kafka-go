@@ -648,7 +648,20 @@ func TestWriteProduceRecordsWritesOnlyValidatedPartitions(t *testing.T) {
 			},
 		},
 	}
-	recordBatch := appendRecordBatch(appendMetadataRecord(nil, []byte{42}, 0))
+	recordBatch := appendRecordBatch(
+		appendMetadataRecord(nil, []byte{42}, 0),
+		appendMetadataRecord(nil, []byte{43}, 1),
+	)
+	if got := int32(binary.BigEndian.Uint32(recordBatch[57:61])); got != 2 {
+		t.Fatalf("RecordBatch record count = %d, want 2", got)
+	}
+	offsets, err := readRecordBatchOffsets(recordBatch)
+	if err != nil {
+		t.Fatalf("reading multi-record batch offsets: %v", err)
+	}
+	if offsets.highWatermark != 2 {
+		t.Fatalf("multi-record batch high watermark = %d, want 2", offsets.highWatermark)
+	}
 	topics := []produceTopicRequest{
 		{
 			name: "foo",
