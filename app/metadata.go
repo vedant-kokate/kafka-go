@@ -382,12 +382,15 @@ func buildDescribeTopicPartitionsResponse(
 	requestedTopics []string,
 	metadata map[string]topicMetadata,
 ) []byte {
+	topicNames := append([]string(nil), requestedTopics...)
+	sort.Strings(topicNames)
+
 	response := make([]byte, 4, 128)
 	response = append(response, correlationID[:]...)
 	response = append(response, 0)
 	response = binary.BigEndian.AppendUint32(response, 0)
-	response = binary.AppendUvarint(response, uint64(len(requestedTopics)+1))
-	for _, name := range requestedTopics {
+	response = binary.AppendUvarint(response, uint64(len(topicNames)+1))
+	for _, name := range topicNames {
 		topic, exists := metadata[name]
 		errorCode := int16(0)
 		if !exists {

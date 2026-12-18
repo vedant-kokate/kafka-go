@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -78,6 +80,194 @@ func TestLoadClusterMetadataAndBuildDescribeResponse(t *testing.T) {
 	if !bytes.Equal(response, expected) {
 		t.Fatalf("response = %x, want %x", response, expected)
 	}
+}
+
+func TestBuildDescribeTopicPartitionsResponseSortsTopicsAndPartitions(t *testing.T) {
+	appleID := [16]byte{1}
+	zebraID := [16]byte{2}
+	partition := func(id int32) partitionMetadata {
+		return partitionMetadata{
+			id:          id,
+			leaderID:    1,
+			leaderEpoch: 4,
+			replicas:    []int32{1, 2},
+			isr:         []int32{1},
+		}
+	}
+	metadata := map[string]topicMetadata{
+		"apple": {
+			id: appleID,
+			partitions: map[int32]partitionMetadata{
+				8: partition(8),
+				2: partition(2),
+			},
+		},
+		"zebra": {
+			id: zebraID,
+			partitions: map[int32]partitionMetadata{
+				1: partition(1),
+				0: partition(0),
+			},
+		},
+	}
+	requestedTopics := []string{"zebra", "apple"}
+	response := buildDescribeTopicPartitionsResponse([4]byte{1, 2, 3, 4}, requestedTopics, metadata)
+
+	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
+		t.Fatalf("message size = %d, want %d", size, len(response)-4)
+	}
+	reader := bytes.NewReader(response[4:])
+	correlationID := make([]byte, 4)
+	if _, err := io.ReadFull(reader, correlationID); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(correlationID, []byte{1, 2, 3, 4}) {
+		t.Fatalf("correlation ID = %x", correlationID)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("response header tags = %d, want empty", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("throttle time = %d, want 0", got)
+	}
+	if got := readTestCompactLength(t, reader); got != 2 {
+		t.Fatalf("topic count = %d, want 2", got)
+	}
+
+	for _, expected := range []struct {
+		name         string
+		id           [16]byte
+		partitionIDs []int32
+	}{
+		{name: "apple", id: appleID, partitionIDs: []int32{2, 8}},
+		{name: "zebra", id: zebraID, partitionIDs: []int32{0, 1}},
+	} {
+		if got := readTestInt16(t, reader); got != 0 {
+			t.Fatalf("%s error code = %d, want 0", expected.name, got)
+		}
+		if got := readTestCompactString(t, reader); got != expected.name {
+			t.Fatalf("topic name = %q, want %q", got, expected.name)
+		}
+		var topicID [16]byte
+		if _, err := io.ReadFull(reader, topicID[:]); err != nil {
+			t.Fatal(err)
+		}
+		if topicID != expected.id {
+			t.Fatalf("%s UUID = %x, want %x", expected.name, topicID, expected.id)
+		}
+		if got := readTestByte(t, reader); got != 0 {
+			t.Fatalf("%s internal flag = %d, want false", expected.name, got)
+		}
+		if got := readTestCompactLength(t, reader); got != uint64(len(expected.partitionIDs)) {
+			t.Fatalf("%s partition count = %d, want %d", expected.name, got, len(expected.partitionIDs))
+		}
+		for _, expectedID := range expected.partitionIDs {
+			if got := readTestInt16(t, reader); got != 0 {
+				t.Fatalf("partition error code = %d, want 0", got)
+			}
+			if got := readTestInt32(t, reader); got != expectedID {
+				t.Fatalf("%s partition ID = %d, want %d", expected.name, got, expectedID)
+			}
+			if got := readTestInt32(t, reader); got != 1 {
+				t.Fatalf("leader ID = %d, want 1", got)
+			}
+			if got := readTestInt32(t, reader); got != 4 {
+				t.Fatalf("leader epoch = %d, want 4", got)
+			}
+			if got := readTestInt32Array(t, reader); !reflect.DeepEqual(got, []int32{1, 2}) {
+				t.Fatalf("replicas = %v, want [1 2]", got)
+			}
+			if got := readTestInt32Array(t, reader); !reflect.DeepEqual(got, []int32{1}) {
+				t.Fatalf("ISR = %v, want [1]", got)
+			}
+			for i := 0; i < 3; i++ {
+				if got := readTestInt32Array(t, reader); len(got) != 0 {
+					t.Fatalf("optional replica array = %v, want empty", got)
+				}
+			}
+			if got := readTestByte(t, reader); got != 0 {
+				t.Fatalf("partition tags = %d, want empty", got)
+			}
+		}
+		if got := readTestInt32(t, reader); got != 0 {
+			t.Fatalf("%s authorized operations = %d, want 0", expected.name, got)
+		}
+		if got := readTestByte(t, reader); got != 0 {
+			t.Fatalf("%s tags = %d, want empty", expected.name, got)
+		}
+	}
+
+	if got := readTestByte(t, reader); got != 0xff {
+		t.Fatalf("next cursor = %d, want -1", got)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("response tags = %d, want empty", got)
+	}
+	if reader.Len() != 0 {
+		t.Fatalf("response contains %d trailing bytes", reader.Len())
+	}
+	if !reflect.DeepEqual(requestedTopics, []string{"zebra", "apple"}) {
+		t.Fatalf("builder changed requested topic slice: %v", requestedTopics)
+	}
+}
+
+func readTestByte(t *testing.T, reader *bytes.Reader) byte {
+	t.Helper()
+	value, err := reader.ReadByte()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+func readTestInt16(t *testing.T, reader *bytes.Reader) int16 {
+	t.Helper()
+	var value [2]byte
+	if _, err := io.ReadFull(reader, value[:]); err != nil {
+		t.Fatal(err)
+	}
+	return int16(binary.BigEndian.Uint16(value[:]))
+}
+
+func readTestInt32(t *testing.T, reader *bytes.Reader) int32 {
+	t.Helper()
+	var value [4]byte
+	if _, err := io.ReadFull(reader, value[:]); err != nil {
+		t.Fatal(err)
+	}
+	return int32(binary.BigEndian.Uint32(value[:]))
+}
+
+func readTestCompactLength(t *testing.T, reader *bytes.Reader) uint64 {
+	t.Helper()
+	encodedLength, err := binary.ReadUvarint(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if encodedLength == 0 {
+		t.Fatal("invalid compact length 0")
+	}
+	return encodedLength - 1
+}
+
+func readTestCompactString(t *testing.T, reader *bytes.Reader) string {
+	t.Helper()
+	length := readTestCompactLength(t, reader)
+	value := make([]byte, int(length))
+	if _, err := io.ReadFull(reader, value); err != nil {
+		t.Fatal(err)
+	}
+	return string(value)
+}
+
+func readTestInt32Array(t *testing.T, reader *bytes.Reader) []int32 {
+	t.Helper()
+	count := readTestCompactLength(t, reader)
+	values := make([]int32, int(count))
+	for i := range values {
+		values[i] = readTestInt32(t, reader)
+	}
+	return values
 }
 
 func appendInt32Array(data []byte, values []int32) []byte {
