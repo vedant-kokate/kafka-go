@@ -65,7 +65,11 @@ func handleRequests(conn net.Conn) error {
 
 		var response []byte
 		if request.apiKey == 75 {
-			response = buildDescribeTopicPartitionsResponse(request.correlationID, request.topics)
+			metadata, err := loadClusterMetadata(clusterMetadataLogPath)
+			if err != nil {
+				return fmt.Errorf("loading cluster metadata: %w", err)
+			}
+			response = buildDescribeTopicPartitionsResponse(request.correlationID, request.topics, metadata)
 		} else {
 			errorCode := int16(0)
 			if request.version < 0 || request.version > 4 {
@@ -204,28 +208,6 @@ func buildApiVersionsResponse(correlationID [4]byte, errorCode int16) []byte {
 	response = append(response, 0)
 	response = binary.BigEndian.AppendUint32(response, 0)
 	response = append(response, 0)
-	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
-	return response
-}
-
-func buildDescribeTopicPartitionsResponse(correlationID [4]byte, topics []string) []byte {
-	response := make([]byte, 4, 42)
-	response = append(response, correlationID[:]...)
-	response = append(response, 0)
-	response = binary.BigEndian.AppendUint32(response, 0)
-	response = binary.AppendUvarint(response, uint64(len(topics)+1))
-	for _, topic := range topics {
-		response = binary.BigEndian.AppendUint16(response, 3)
-		topicBytes := []byte(topic)
-		response = binary.AppendUvarint(response, uint64(len(topicBytes)+1))
-		response = append(response, topicBytes...)
-		response = append(response, make([]byte, 16)...)
-		response = append(response, 0)
-		response = append(response, 1)
-		response = binary.BigEndian.AppendUint32(response, 0)
-		response = append(response, 0)
-	}
-	response = append(response, 0xff, 0)
 	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
 	return response
 }
