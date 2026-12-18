@@ -229,13 +229,14 @@ func TestBuildApiVersionsResponseAdvertisesFetch(t *testing.T) {
 	if got := readTestInt16(t, reader); got != 0 {
 		t.Fatalf("error code = %d, want 0", got)
 	}
-	if got := readTestCompactLength(t, reader); got != 3 {
-		t.Fatalf("API count = %d, want 3", got)
+	if got := readTestCompactLength(t, reader); got != 4 {
+		t.Fatalf("API count = %d, want 4", got)
 	}
 	for _, expected := range []struct {
 		key      int16
 		min, max int16
 	}{
+		{key: 0, min: 0, max: 11},
 		{key: 1, min: 0, max: 16},
 		{key: 18, min: 0, max: 4},
 		{key: 75, min: 0, max: 0},
@@ -512,7 +513,10 @@ func TestBuildFetchResponseReadsPartitionLog(t *testing.T) {
 			},
 		},
 	}
-	recordBatches := appendRecordBatch(appendMetadataRecord(nil, []byte{42}, 0))
+	recordBatches := appendRecordBatch(
+		appendMetadataRecord(nil, []byte{42}, 0),
+		appendMetadataRecord(nil, []byte{43}, 1),
+	)
 	logDir := t.TempDir()
 	partitionDir := filepath.Join(logDir, "foo-0")
 	if err := os.MkdirAll(partitionDir, 0o700); err != nil {
@@ -540,11 +544,11 @@ func TestBuildFetchResponseReadsPartitionLog(t *testing.T) {
 	if _, err := io.CopyN(io.Discard, reader, 4+1+4+2+4+1+16+1+4+2); err != nil {
 		t.Fatalf("reading response prefix: %v", err)
 	}
-	if got := readTestInt64(t, reader); got != 1 {
-		t.Fatalf("high watermark = %d, want 1", got)
+	if got := readTestInt64(t, reader); got != 2 {
+		t.Fatalf("high watermark = %d, want 2", got)
 	}
-	if got := readTestInt64(t, reader); got != 1 {
-		t.Fatalf("last stable offset = %d, want 1", got)
+	if got := readTestInt64(t, reader); got != 2 {
+		t.Fatalf("last stable offset = %d, want 2", got)
 	}
 	if got := readTestInt64(t, reader); got != 0 {
 		t.Fatalf("log start offset = %d, want 0", got)

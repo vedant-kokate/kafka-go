@@ -265,10 +265,14 @@ func skipTaggedFields(reader *bufio.Reader) error {
 }
 
 func buildApiVersionsResponse(correlationID [4]byte, errorCode int16) []byte {
-	response := make([]byte, 4, 37)
+	response := make([]byte, 4, 44)
 	response = append(response, correlationID[:]...)
 	response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
-	response = append(response, 4)
+	response = append(response, 5)
+	response = binary.BigEndian.AppendUint16(response, 0)
+	response = binary.BigEndian.AppendUint16(response, 0)
+	response = binary.BigEndian.AppendUint16(response, 11)
+	response = append(response, 0)
 	response = binary.BigEndian.AppendUint16(response, 1)
 	response = binary.BigEndian.AppendUint16(response, 0)
 	response = binary.BigEndian.AppendUint16(response, 16)
