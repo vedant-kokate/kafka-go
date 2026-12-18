@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"io"
 	"net"
@@ -97,7 +98,8 @@ func TestLoadClusterMetadataAndBuildDescribeResponse(t *testing.T) {
 
 func TestReadLogDirectoryMetadata(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "meta.properties")
-	content := "version=1\nnode.id=4\ndirectory.id=00010203-0405-0607-0809-0a0b0c0d0e0f\n"
+	wantID := [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	content := "version=1\nnode.id=4\ndirectory.id=" + base64.RawURLEncoding.EncodeToString(wantID[:]) + "\n"
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("writing meta.properties: %v", err)
 	}
@@ -106,9 +108,16 @@ func TestReadLogDirectoryMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading log directory metadata: %v", err)
 	}
-	wantID := [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 	if got.nodeID != 4 || got.directoryID != wantID {
 		t.Fatalf("log directory metadata = %+v, want node 4 and directory %x", got, wantID)
+	}
+
+	standardUUID, err := parseMetadataUUID("00010203-0405-0607-0809-0a0b0c0d0e0f")
+	if err != nil {
+		t.Fatalf("parsing standard UUID: %v", err)
+	}
+	if standardUUID != wantID {
+		t.Fatalf("standard UUID = %x, want %x", standardUUID, wantID)
 	}
 }
 

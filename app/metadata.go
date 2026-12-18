@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -168,12 +169,20 @@ func readLogDirectoryMetadata(path string) (logDirectoryMetadata, error) {
 func parseMetadataUUID(value string) ([16]byte, error) {
 	var id [16]byte
 	compact := strings.ReplaceAll(value, "-", "")
-	if len(compact) != 32 {
-		return id, fmt.Errorf("UUID must contain 32 hexadecimal digits")
+	if len(compact) == 32 {
+		decoded, err := hex.DecodeString(compact)
+		if err == nil {
+			copy(id[:], decoded)
+			return id, nil
+		}
 	}
-	decoded, err := hex.DecodeString(compact)
+
+	decoded, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil {
-		return id, err
+		return id, fmt.Errorf("invalid UUID encoding: %w", err)
+	}
+	if len(decoded) != len(id) {
+		return id, fmt.Errorf("UUID decoded to %d bytes, want %d", len(decoded), len(id))
 	}
 	copy(id[:], decoded)
 	return id, nil
