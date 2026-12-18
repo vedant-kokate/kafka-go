@@ -471,7 +471,7 @@ func TestReadProduceRequestAndBuildInvalidResponse(t *testing.T) {
 	requestPayload = binary.BigEndian.AppendUint32(requestPayload, 1000)
 	requestPayload = append(requestPayload, 2, 4, 'f', 'o', 'o', 2)
 	requestPayload = binary.BigEndian.AppendUint32(requestPayload, 3)
-	requestPayload = append(requestPayload, 0, 0, 0, 0)
+	requestPayload = append(requestPayload, 3, 0xaa, 0xbb, 0, 0, 0)
 
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
@@ -495,8 +495,11 @@ func TestReadProduceRequestAndBuildInvalidResponse(t *testing.T) {
 	if len(request.produceTopics) != 1 || request.produceTopics[0].name != "foo" {
 		t.Fatalf("produce topics = %+v, want [foo]", request.produceTopics)
 	}
-	if !reflect.DeepEqual(request.produceTopics[0].partitions, []int32{3}) {
-		t.Fatalf("partition indices = %v, want [3]", request.produceTopics[0].partitions)
+	if len(request.produceTopics[0].partitions) != 1 || request.produceTopics[0].partitions[0].index != 3 {
+		t.Fatalf("partition requests = %+v, want partition 3", request.produceTopics[0].partitions)
+	}
+	if !bytes.Equal(request.produceTopics[0].partitions[0].records, []byte{0xaa, 0xbb}) {
+		t.Fatalf("produce records = %x, want aabb", request.produceTopics[0].partitions[0].records)
 	}
 
 	response := buildProduceResponse(
@@ -577,7 +580,10 @@ func TestBuildProduceResponseValidatesLocalPartitionDirectory(t *testing.T) {
 			},
 		},
 	}
-	topics := []produceTopicRequest{{name: "foo", partitions: []int32{7}}}
+	topics := []produceTopicRequest{{
+		name:       "foo",
+		partitions: []producePartitionRequest{{index: 7}},
+	}}
 
 	for _, test := range []struct {
 		name        string
@@ -624,6 +630,63 @@ func TestBuildProduceResponseValidatesLocalPartitionDirectory(t *testing.T) {
 				t.Fatalf("log start offset = %d, want %d", got, wantLogStartOffset)
 			}
 		})
+	}
+}
+
+func TestWriteProduceRecordsWritesOnlyValidatedPartitions(t *testing.T) {
+	logDir := t.TempDir()
+	directoryID := [16]byte{2}
+	metadata := map[string]topicMetadata{
+		"foo": {
+			partitions: map[int32]partitionMetadata{
+				7: {
+					id:              7,
+					replicas:        []int32{1},
+					directoryIDs:    [][16]byte{directoryID},
+					hasDirectoryIDs: true,
+				},
+			},
+		},
+	}
+	recordBatch := appendRecordBatch(appendMetadataRecord(nil, []byte{42}, 0))
+	topics := []produceTopicRequest{
+		{
+			name: "foo",
+			partitions: []producePartitionRequest{
+				{index: 7, records: recordBatch},
+				{index: 8, records: []byte{1, 2, 3}},
+			},
+		},
+		{
+			name:       "missing",
+			partitions: []producePartitionRequest{{index: 0, records: []byte{4, 5, 6}}},
+		},
+	}
+
+	if err := writeProduceRecords(
+		logDir,
+		topics,
+		metadata,
+		logDirectoryMetadata{nodeID: 1, directoryID: directoryID},
+	); err != nil {
+		t.Fatalf("writing Produce records: %v", err)
+	}
+
+	logPath := filepath.Join(logDir, "foo-7", "00000000000000000000.log")
+	written, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("reading written partition log: %v", err)
+	}
+	if !bytes.Equal(written, recordBatch) {
+		t.Fatalf("partition log = %x, want exact batch %x", written, recordBatch)
+	}
+	for _, invalidPath := range []string{
+		filepath.Join(logDir, "foo-8", "00000000000000000000.log"),
+		filepath.Join(logDir, "missing-0", "00000000000000000000.log"),
+	} {
+		if _, err := os.Stat(invalidPath); !os.IsNotExist(err) {
+			t.Fatalf("invalid partition log %s exists or returned unexpected error: %v", invalidPath, err)
+		}
 	}
 }
 

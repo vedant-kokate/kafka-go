@@ -61,6 +61,58 @@ func readPartitionLog(logDir, topicName string, partition int32) (partitionLogDa
 	return offsets, nil
 }
 
+func validProducePartition(topic topicMetadata, partitionID int32, directory logDirectoryMetadata) bool {
+	partition, exists := topic.partitions[partitionID]
+	return exists && partition.storedOnDirectory(directory)
+}
+
+func writeProduceRecords(
+	logDir string,
+	topics []produceTopicRequest,
+	metadata map[string]topicMetadata,
+	directory logDirectoryMetadata,
+) error {
+	for _, topic := range topics {
+		topicInfo, exists := metadata[topic.name]
+		if !exists {
+			continue
+		}
+		for _, partition := range topic.partitions {
+			if len(partition.records) == 0 || !validProducePartition(topicInfo, partition.index, directory) {
+				continue
+			}
+
+			partitionDir := filepath.Join(logDir, fmt.Sprintf("%s-%d", topic.name, partition.index))
+			if err := os.MkdirAll(partitionDir, 0o755); err != nil {
+				return fmt.Errorf("creating partition directory %s: %w", partitionDir, err)
+			}
+			logPath := filepath.Join(partitionDir, "00000000000000000000.log")
+			file, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+			if err != nil {
+				return fmt.Errorf("opening partition log %s: %w", logPath, err)
+			}
+			written, writeErr := file.Write(partition.records)
+			if writeErr == nil && written != len(partition.records) {
+				writeErr = io.ErrShortWrite
+			}
+			if writeErr == nil {
+				writeErr = file.Sync()
+			}
+			closeErr := file.Close()
+			if writeErr != nil {
+				if closeErr != nil {
+					return fmt.Errorf("writing partition log %s: %w (close also failed: %v)", logPath, writeErr, closeErr)
+				}
+				return fmt.Errorf("writing partition log %s: %w", logPath, writeErr)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("closing partition log %s: %w", logPath, closeErr)
+			}
+		}
+	}
+	return nil
+}
+
 func readRecordBatchOffsets(records []byte) (partitionLogData, error) {
 	var offsets partitionLogData
 	for position := 0; position < len(records); {

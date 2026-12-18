@@ -53,7 +53,12 @@ type fetchTopicRequest struct {
 
 type produceTopicRequest struct {
 	name       string
-	partitions []int32
+	partitions []producePartitionRequest
+}
+
+type producePartitionRequest struct {
+	index   int32
+	records []byte
 }
 
 func handleRequests(conn net.Conn) error {
@@ -86,6 +91,9 @@ func handleRequests(conn net.Conn) error {
 			directory, err := readLogDirectoryMetadata(filepath.Join(logDir, "meta.properties"))
 			if err != nil {
 				return fmt.Errorf("loading log directory metadata: %w", err)
+			}
+			if err := writeProduceRecords(logDir, request.produceTopics, metadata, directory); err != nil {
+				return fmt.Errorf("writing produce records: %w", err)
 			}
 			response = buildProduceResponse(request.correlationID, request.produceTopics, metadata, directory)
 		} else if request.apiKey == 1 {
@@ -204,13 +212,17 @@ func readKafkaRequest(conn net.Conn, messageSize int64) (kafkaRequest, error) {
 				if err != nil {
 					return kafkaRequest{}, fmt.Errorf("reading produce partition index: %w", err)
 				}
-				if err := skipNullableCompactBytes(reader); err != nil {
+				records, err := readNullableCompactBytes(reader)
+				if err != nil {
 					return kafkaRequest{}, fmt.Errorf("reading produce records: %w", err)
 				}
 				if err := skipTaggedFields(reader); err != nil {
 					return kafkaRequest{}, fmt.Errorf("reading produce partition tags: %w", err)
 				}
-				topic.partitions = append(topic.partitions, partitionIndex)
+				topic.partitions = append(topic.partitions, producePartitionRequest{
+					index:   partitionIndex,
+					records: records,
+				})
 			}
 			if err := skipTaggedFields(reader); err != nil {
 				return kafkaRequest{}, fmt.Errorf("reading produce topic tags: %w", err)
@@ -263,6 +275,25 @@ func readKafkaRequest(conn net.Conn, messageSize int64) (kafkaRequest, error) {
 
 func skipNullableCompactString(reader *bufio.Reader) error {
 	return skipNullableCompactBytes(reader)
+}
+
+func readNullableCompactBytes(reader *bufio.Reader) ([]byte, error) {
+	encodedLength, err := binary.ReadUvarint(reader)
+	if err != nil {
+		return nil, err
+	}
+	if encodedLength == 0 {
+		return nil, nil
+	}
+	length := encodedLength - 1
+	if length > uint64(^uint(0)>>1) {
+		return nil, fmt.Errorf("compact data is too large")
+	}
+	value := make([]byte, int(length))
+	if _, err := io.ReadFull(reader, value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
 func skipNullableCompactBytes(reader *bufio.Reader) error {
@@ -387,13 +418,10 @@ func buildProduceResponse(
 		topicInfo, topicExists := metadata[topic.name]
 		for _, partition := range topic.partitions {
 			errorCode := int16(3)
-			if topicExists {
-				partitionInfo, partitionExists := topicInfo.partitions[partition]
-				if partitionExists && partitionInfo.storedOnDirectory(directory) {
-					errorCode = 0
-				}
+			if topicExists && validProducePartition(topicInfo, partition.index, directory) {
+				errorCode = 0
 			}
-			response = binary.BigEndian.AppendUint32(response, uint32(partition))
+			response = binary.BigEndian.AppendUint32(response, uint32(partition.index))
 			response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
 			baseOffset := int64(-1)
 			logStartOffset := int64(-1)
