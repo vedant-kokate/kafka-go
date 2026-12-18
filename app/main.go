@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -31,8 +32,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	response := []byte{0, 0, 0, 0, 0, 0, 0, 0}
+	version := int16(binary.BigEndian.Uint16(requestPrefix[6:8]))
+	errorCode := int16(0)
+	if version < 0 || version > 4 {
+		errorCode = 35
+	}
+
+	response := make([]byte, 10)
 	copy(response[4:], requestPrefix[8:12])
+	binary.BigEndian.PutUint16(response[8:], uint16(errorCode))
 	if _, err := conn.Write(response); err != nil {
 		fmt.Println("Error writing response: ", err.Error())
 		os.Exit(1)
