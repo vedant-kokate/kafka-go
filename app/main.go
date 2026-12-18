@@ -78,7 +78,16 @@ func handleRequests(conn net.Conn) error {
 
 		var response []byte
 		if request.apiKey == 0 {
-			response = buildProduceInvalidResponse(request.correlationID, request.produceTopics)
+			metadata, err := loadClusterMetadata(clusterMetadataLogPath)
+			if err != nil {
+				return fmt.Errorf("loading cluster metadata: %w", err)
+			}
+			logDir := filepath.Dir(filepath.Dir(clusterMetadataLogPath))
+			directory, err := readLogDirectoryMetadata(filepath.Join(logDir, "meta.properties"))
+			if err != nil {
+				return fmt.Errorf("loading log directory metadata: %w", err)
+			}
+			response = buildProduceResponse(request.correlationID, request.produceTopics, metadata, directory)
 		} else if request.apiKey == 1 {
 			if len(request.fetchTopics) == 0 {
 				response = buildFetchEmptyTopicsResponse(request.correlationID)
@@ -360,7 +369,12 @@ func buildApiVersionsResponse(correlationID [4]byte, errorCode int16) []byte {
 	return response
 }
 
-func buildProduceInvalidResponse(correlationID [4]byte, topics []produceTopicRequest) []byte {
+func buildProduceResponse(
+	correlationID [4]byte,
+	topics []produceTopicRequest,
+	metadata map[string]topicMetadata,
+	directory logDirectoryMetadata,
+) []byte {
 	response := make([]byte, 4, 64)
 	response = append(response, correlationID[:]...)
 	response = append(response, 0)
@@ -370,12 +384,26 @@ func buildProduceInvalidResponse(correlationID [4]byte, topics []produceTopicReq
 		response = binary.AppendUvarint(response, uint64(len(name)+1))
 		response = append(response, name...)
 		response = binary.AppendUvarint(response, uint64(len(topic.partitions)+1))
+		topicInfo, topicExists := metadata[topic.name]
 		for _, partition := range topic.partitions {
+			errorCode := int16(3)
+			if topicExists {
+				partitionInfo, partitionExists := topicInfo.partitions[partition]
+				if partitionExists && partitionInfo.storedOnDirectory(directory) {
+					errorCode = 0
+				}
+			}
 			response = binary.BigEndian.AppendUint32(response, uint32(partition))
-			response = binary.BigEndian.AppendUint16(response, 3)
+			response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
+			baseOffset := int64(-1)
+			logStartOffset := int64(-1)
+			if errorCode == 0 {
+				baseOffset = 0
+				logStartOffset = 0
+			}
+			response = binary.BigEndian.AppendUint64(response, uint64(baseOffset))
 			response = binary.BigEndian.AppendUint64(response, ^uint64(0))
-			response = binary.BigEndian.AppendUint64(response, ^uint64(0))
-			response = binary.BigEndian.AppendUint64(response, ^uint64(0))
+			response = binary.BigEndian.AppendUint64(response, uint64(logStartOffset))
 			response = append(response, 1, 0)
 			response = append(response, 0)
 		}

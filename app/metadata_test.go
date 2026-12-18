@@ -19,7 +19,8 @@ func TestLoadClusterMetadataAndBuildDescribeResponse(t *testing.T) {
 	topicRecord = append(topicRecord, topicID[:]...)
 	topicRecord = append(topicRecord, 0)
 
-	partitionRecord := []byte{1, 3, 0}
+	directoryID := [16]byte{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1}
+	partitionRecord := []byte{1, 3, 1}
 	partitionRecord = binary.BigEndian.AppendUint32(partitionRecord, 7)
 	partitionRecord = append(partitionRecord, topicID[:]...)
 	partitionRecord = appendInt32Array(partitionRecord, []int32{1})
@@ -29,11 +30,16 @@ func TestLoadClusterMetadataAndBuildDescribeResponse(t *testing.T) {
 	partitionRecord = binary.BigEndian.AppendUint32(partitionRecord, 1)
 	partitionRecord = binary.BigEndian.AppendUint32(partitionRecord, 9)
 	partitionRecord = binary.BigEndian.AppendUint32(partitionRecord, 2)
+	partitionRecord = append(partitionRecord, 2)
+	partitionRecord = append(partitionRecord, directoryID[:]...)
 	partitionRecord = append(partitionRecord, 0)
 
+	orphanPartitionRecord := append([]byte(nil), partitionRecord...)
+	orphanPartitionRecord[7] ^= 0xff
 	logData := appendRecordBatch(
 		appendMetadataRecord(nil, topicRecord, 0),
 		appendMetadataRecord(nil, partitionRecord, 1),
+		appendMetadataRecord(nil, orphanPartitionRecord, 2),
 	)
 	logPath := filepath.Join(t.TempDir(), "metadata.log")
 	if err := os.WriteFile(logPath, logData, 0o600); err != nil {
@@ -58,6 +64,12 @@ func TestLoadClusterMetadataAndBuildDescribeResponse(t *testing.T) {
 	if partition.leaderID != 1 || partition.leaderEpoch != 9 {
 		t.Fatalf("partition metadata = %+v, want leader 1 and epoch 9", partition)
 	}
+	if !partition.hasDirectoryIDs || !reflect.DeepEqual(partition.directoryIDs, [][16]byte{directoryID}) {
+		t.Fatalf("partition directory IDs = %x, want [%x]", partition.directoryIDs, directoryID)
+	}
+	if len(topic.partitions) != 1 {
+		t.Fatalf("topic has %d partitions, want only the partition referencing its UUID", len(topic.partitions))
+	}
 
 	response := buildDescribeTopicPartitionsResponse([4]byte{1, 2, 3, 4}, []string{"foo"}, metadata)
 	expected := make([]byte, 4)
@@ -80,6 +92,23 @@ func TestLoadClusterMetadataAndBuildDescribeResponse(t *testing.T) {
 	binary.BigEndian.PutUint32(expected[:4], uint32(len(expected)-4))
 	if !bytes.Equal(response, expected) {
 		t.Fatalf("response = %x, want %x", response, expected)
+	}
+}
+
+func TestReadLogDirectoryMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.properties")
+	content := "version=1\nnode.id=4\ndirectory.id=00010203-0405-0607-0809-0a0b0c0d0e0f\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("writing meta.properties: %v", err)
+	}
+
+	got, err := readLogDirectoryMetadata(path)
+	if err != nil {
+		t.Fatalf("reading log directory metadata: %v", err)
+	}
+	wantID := [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	if got.nodeID != 4 || got.directoryID != wantID {
+		t.Fatalf("log directory metadata = %+v, want node 4 and directory %x", got, wantID)
 	}
 }
 
@@ -453,7 +482,12 @@ func TestReadProduceRequestAndBuildInvalidResponse(t *testing.T) {
 		t.Fatalf("partition indices = %v, want [3]", request.produceTopics[0].partitions)
 	}
 
-	response := buildProduceInvalidResponse(request.correlationID, request.produceTopics)
+	response := buildProduceResponse(
+		request.correlationID,
+		request.produceTopics,
+		map[string]topicMetadata{},
+		logDirectoryMetadata{},
+	)
 	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
 		t.Fatalf("message size = %d, want %d", size, len(response)-4)
 	}
@@ -507,6 +541,72 @@ func TestReadProduceRequestAndBuildInvalidResponse(t *testing.T) {
 	}
 	if reader.Len() != 0 {
 		t.Fatalf("response contains %d trailing bytes", reader.Len())
+	}
+}
+
+func TestBuildProduceResponseValidatesLocalPartitionDirectory(t *testing.T) {
+	topicID := [16]byte{1}
+	directoryID := [16]byte{2}
+	metadata := map[string]topicMetadata{
+		"foo": {
+			id: topicID,
+			partitions: map[int32]partitionMetadata{
+				7: {
+					id:              7,
+					replicas:        []int32{1, 2},
+					directoryIDs:    [][16]byte{directoryID, {3}},
+					hasDirectoryIDs: true,
+				},
+			},
+		},
+	}
+	topics := []produceTopicRequest{{name: "foo", partitions: []int32{7}}}
+
+	for _, test := range []struct {
+		name        string
+		directoryID [16]byte
+		wantError   int16
+		wantOffset  int64
+	}{
+		{name: "local directory matches", directoryID: directoryID, wantError: 0, wantOffset: 0},
+		{name: "local directory differs", directoryID: [16]byte{4}, wantError: 3, wantOffset: -1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := buildProduceResponse(
+				[4]byte{},
+				topics,
+				metadata,
+				logDirectoryMetadata{nodeID: 1, directoryID: test.directoryID},
+			)
+			reader := bytes.NewReader(response[4:])
+			var correlationID [4]byte
+			if _, err := io.ReadFull(reader, correlationID[:]); err != nil {
+				t.Fatal(err)
+			}
+			if got := readTestByte(t, reader); got != 0 {
+				t.Fatalf("response header tags = %d, want empty", got)
+			}
+			_ = readTestCompactLength(t, reader)
+			_ = readTestCompactString(t, reader)
+			_ = readTestCompactLength(t, reader)
+			_ = readTestInt32(t, reader)
+			if got := readTestInt16(t, reader); got != test.wantError {
+				t.Fatalf("partition error code = %d, want %d", got, test.wantError)
+			}
+			if got := readTestInt64(t, reader); got != test.wantOffset {
+				t.Fatalf("base offset = %d, want %d", got, test.wantOffset)
+			}
+			if got := readTestInt64(t, reader); got != -1 {
+				t.Fatalf("log append time = %d, want -1", got)
+			}
+			wantLogStartOffset := int64(-1)
+			if test.wantError == 0 {
+				wantLogStartOffset = 0
+			}
+			if got := readTestInt64(t, reader); got != wantLogStartOffset {
+				t.Fatalf("log start offset = %d, want %d", got, wantLogStartOffset)
+			}
+		})
 	}
 }
 

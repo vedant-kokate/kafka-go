@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 const clusterMetadataLogPath = "/tmp/kraft-combined-logs/__cluster_metadata-0/00000000000000000000.log"
@@ -18,11 +21,18 @@ type topicMetadata struct {
 }
 
 type partitionMetadata struct {
-	id          int32
-	leaderID    int32
-	leaderEpoch int32
-	replicas    []int32
-	isr         []int32
+	id              int32
+	leaderID        int32
+	leaderEpoch     int32
+	replicas        []int32
+	isr             []int32
+	directoryIDs    [][16]byte
+	hasDirectoryIDs bool
+}
+
+type logDirectoryMetadata struct {
+	nodeID      int32
+	directoryID [16]byte
 }
 
 type partitionLogData struct {
@@ -112,6 +122,61 @@ func loadClusterMetadata(path string) (map[string]topicMetadata, error) {
 		topics[name] = *topic
 	}
 	return topics, nil
+}
+
+func readLogDirectoryMetadata(path string) (logDirectoryMetadata, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return logDirectoryMetadata{}, err
+	}
+
+	properties := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
+			continue
+		}
+		key, value, found := strings.Cut(line, "=")
+		if found {
+			properties[strings.TrimSpace(key)] = strings.TrimSpace(value)
+		}
+	}
+
+	nodeIDValue, exists := properties["node.id"]
+	if !exists {
+		nodeIDValue, exists = properties["broker.id"]
+	}
+	if !exists {
+		return logDirectoryMetadata{}, fmt.Errorf("node.id is missing from %s", path)
+	}
+	nodeID, err := strconv.ParseInt(nodeIDValue, 10, 32)
+	if err != nil {
+		return logDirectoryMetadata{}, fmt.Errorf("invalid node.id in %s: %w", path, err)
+	}
+
+	directoryIDValue, exists := properties["directory.id"]
+	if !exists {
+		return logDirectoryMetadata{}, fmt.Errorf("directory.id is missing from %s", path)
+	}
+	directoryID, err := parseMetadataUUID(directoryIDValue)
+	if err != nil {
+		return logDirectoryMetadata{}, fmt.Errorf("invalid directory.id in %s: %w", path, err)
+	}
+	return logDirectoryMetadata{nodeID: int32(nodeID), directoryID: directoryID}, nil
+}
+
+func parseMetadataUUID(value string) ([16]byte, error) {
+	var id [16]byte
+	compact := strings.ReplaceAll(value, "-", "")
+	if len(compact) != 32 {
+		return id, fmt.Errorf("UUID must contain 32 hexadecimal digits")
+	}
+	decoded, err := hex.DecodeString(compact)
+	if err != nil {
+		return id, err
+	}
+	copy(id[:], decoded)
+	return id, nil
 }
 
 func parseMetadataBatch(
@@ -331,6 +396,13 @@ func parsePartitionRecord(reader *bytes.Reader, version uint64) (partitionMetada
 	if _, err := readMetadataInt32(reader); err != nil {
 		return partitionMetadata{}, topicID, err
 	}
+	partition := partitionMetadata{
+		id:          partitionID,
+		leaderID:    leaderID,
+		leaderEpoch: leaderEpoch,
+		replicas:    replicas,
+		isr:         isr,
+	}
 	if version >= 1 {
 		directoryCount, err := readMetadataCompactLength(reader)
 		if err != nil {
@@ -339,21 +411,34 @@ func parsePartitionRecord(reader *bytes.Reader, version uint64) (partitionMetada
 		if directoryCount > uint64(reader.Len()/16) {
 			return partitionMetadata{}, topicID, fmt.Errorf("invalid replica directory count: %d", directoryCount)
 		}
-		if _, err := reader.Seek(int64(directoryCount*16), io.SeekCurrent); err != nil {
-			return partitionMetadata{}, topicID, err
+		directoryIDs := make([][16]byte, int(directoryCount))
+		for i := range directoryIDs {
+			if _, err := io.ReadFull(reader, directoryIDs[i][:]); err != nil {
+				return partitionMetadata{}, topicID, err
+			}
 		}
+		partition.directoryIDs = directoryIDs
+		partition.hasDirectoryIDs = true
 	}
 	if err := skipMetadataTaggedFields(reader); err != nil {
 		return partitionMetadata{}, topicID, fmt.Errorf("reading partition tagged fields: %w", err)
 	}
 
-	return partitionMetadata{
-		id:          partitionID,
-		leaderID:    leaderID,
-		leaderEpoch: leaderEpoch,
-		replicas:    replicas,
-		isr:         isr,
-	}, topicID, nil
+	return partition, topicID, nil
+}
+
+func (partition partitionMetadata) storedOnDirectory(directory logDirectoryMetadata) bool {
+	if !partition.hasDirectoryIDs {
+		return true
+	}
+	for i, replicaID := range partition.replicas {
+		if replicaID == directory.nodeID &&
+			i < len(partition.directoryIDs) &&
+			partition.directoryIDs[i] == directory.directoryID {
+			return true
+		}
+	}
+	return false
 }
 
 func readMetadataInt32(reader *bytes.Reader) (int32, error) {
