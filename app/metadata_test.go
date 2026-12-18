@@ -211,6 +211,58 @@ func TestBuildDescribeTopicPartitionsResponseSortsTopicsAndPartitions(t *testing
 	}
 }
 
+func TestBuildApiVersionsResponseAdvertisesFetch(t *testing.T) {
+	response := buildApiVersionsResponse([4]byte{1, 2, 3, 4}, 0)
+	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
+		t.Fatalf("message size = %d, want %d", size, len(response)-4)
+	}
+
+	reader := bytes.NewReader(response[4:])
+	correlationID := make([]byte, 4)
+	if _, err := io.ReadFull(reader, correlationID); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(correlationID, []byte{1, 2, 3, 4}) {
+		t.Fatalf("correlation ID = %x", correlationID)
+	}
+	if got := readTestInt16(t, reader); got != 0 {
+		t.Fatalf("error code = %d, want 0", got)
+	}
+	if got := readTestCompactLength(t, reader); got != 3 {
+		t.Fatalf("API count = %d, want 3", got)
+	}
+	for _, expected := range []struct {
+		key      int16
+		min, max int16
+	}{
+		{key: 1, min: 0, max: 16},
+		{key: 18, min: 0, max: 4},
+		{key: 75, min: 0, max: 0},
+	} {
+		if got := readTestInt16(t, reader); got != expected.key {
+			t.Fatalf("API key = %d, want %d", got, expected.key)
+		}
+		if got := readTestInt16(t, reader); got != expected.min {
+			t.Fatalf("API %d min version = %d, want %d", expected.key, got, expected.min)
+		}
+		if got := readTestInt16(t, reader); got != expected.max {
+			t.Fatalf("API %d max version = %d, want %d", expected.key, got, expected.max)
+		}
+		if got := readTestByte(t, reader); got != 0 {
+			t.Fatalf("API %d tags = %d, want empty", expected.key, got)
+		}
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("throttle time = %d, want 0", got)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("response tags = %d, want empty", got)
+	}
+	if reader.Len() != 0 {
+		t.Fatalf("response contains %d trailing bytes", reader.Len())
+	}
+}
+
 func readTestByte(t *testing.T, reader *bytes.Reader) byte {
 	t.Helper()
 	value, err := reader.ReadByte()
