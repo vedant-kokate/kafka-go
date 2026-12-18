@@ -469,9 +469,11 @@ func TestReadProduceRequestAndBuildInvalidResponse(t *testing.T) {
 	requestPayload := []byte{0, 0, 0, 11, 1, 2, 3, 4, 0xff, 0xff, 0, 0}
 	requestPayload = append(requestPayload, 0xff, 0xff)
 	requestPayload = binary.BigEndian.AppendUint32(requestPayload, 1000)
-	requestPayload = append(requestPayload, 2, 4, 'f', 'o', 'o', 2)
+	requestPayload = append(requestPayload, 2, 4, 'f', 'o', 'o', 3)
 	requestPayload = binary.BigEndian.AppendUint32(requestPayload, 3)
-	requestPayload = append(requestPayload, 3, 0xaa, 0xbb, 0, 0, 0)
+	requestPayload = append(requestPayload, 3, 0xaa, 0xbb, 0)
+	requestPayload = binary.BigEndian.AppendUint32(requestPayload, 4)
+	requestPayload = append(requestPayload, 2, 0xcc, 0, 0, 0)
 
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
@@ -495,11 +497,16 @@ func TestReadProduceRequestAndBuildInvalidResponse(t *testing.T) {
 	if len(request.produceTopics) != 1 || request.produceTopics[0].name != "foo" {
 		t.Fatalf("produce topics = %+v, want [foo]", request.produceTopics)
 	}
-	if len(request.produceTopics[0].partitions) != 1 || request.produceTopics[0].partitions[0].index != 3 {
-		t.Fatalf("partition requests = %+v, want partition 3", request.produceTopics[0].partitions)
+	if len(request.produceTopics[0].partitions) != 2 ||
+		request.produceTopics[0].partitions[0].index != 3 ||
+		request.produceTopics[0].partitions[1].index != 4 {
+		t.Fatalf("partition requests = %+v, want partitions 3 and 4", request.produceTopics[0].partitions)
 	}
 	if !bytes.Equal(request.produceTopics[0].partitions[0].records, []byte{0xaa, 0xbb}) {
 		t.Fatalf("produce records = %x, want aabb", request.produceTopics[0].partitions[0].records)
+	}
+	if !bytes.Equal(request.produceTopics[0].partitions[1].records, []byte{0xcc}) {
+		t.Fatalf("second produce records = %x, want cc", request.produceTopics[0].partitions[1].records)
 	}
 
 	response := buildProduceResponse(
@@ -528,30 +535,33 @@ func TestReadProduceRequestAndBuildInvalidResponse(t *testing.T) {
 	if got := readTestCompactString(t, reader); got != "foo" {
 		t.Fatalf("topic name = %q, want foo", got)
 	}
-	if got := readTestCompactLength(t, reader); got != 1 {
-		t.Fatalf("partition count = %d, want 1", got)
+	if got := readTestCompactLength(t, reader); got != 2 {
+		t.Fatalf("partition count = %d, want 2", got)
 	}
-	if got := readTestInt32(t, reader); got != 3 {
-		t.Fatalf("partition index = %d, want 3", got)
-	}
-	if got := readTestInt16(t, reader); got != 3 {
-		t.Fatalf("partition error code = %d, want UNKNOWN_TOPIC_OR_PARTITION (3)", got)
-	}
-	for _, field := range []string{"base offset", "log append time", "log start offset"} {
-		if got := readTestInt64(t, reader); got != -1 {
-			t.Fatalf("%s = %d, want -1", field, got)
+	for _, expectedPartition := range []int32{3, 4} {
+		if got := readTestInt32(t, reader); got != expectedPartition {
+			t.Fatalf("partition index = %d, want %d", got, expectedPartition)
 		}
-	}
-	if got := readTestCompactLength(t, reader); got != 0 {
-		t.Fatalf("record errors count = %d, want 0", got)
+		if got := readTestInt16(t, reader); got != 3 {
+			t.Fatalf("partition error code = %d, want UNKNOWN_TOPIC_OR_PARTITION (3)", got)
+		}
+		for _, field := range []string{"base offset", "log append time", "log start offset"} {
+			if got := readTestInt64(t, reader); got != -1 {
+				t.Fatalf("%s = %d, want -1", field, got)
+			}
+		}
+		if got := readTestCompactLength(t, reader); got != 0 {
+			t.Fatalf("record errors count = %d, want 0", got)
+		}
+		if got := readTestByte(t, reader); got != 0 {
+			t.Fatalf("error message = %d, want null", got)
+		}
+		if got := readTestByte(t, reader); got != 0 {
+			t.Fatalf("partition tags = %d, want empty", got)
+		}
 	}
 	if got := readTestByte(t, reader); got != 0 {
-		t.Fatalf("error message = %d, want null", got)
-	}
-	for _, field := range []string{"partition", "topic"} {
-		if got := readTestByte(t, reader); got != 0 {
-			t.Fatalf("%s tags = %d, want empty", field, got)
-		}
+		t.Fatalf("topic tags = %d, want empty", got)
 	}
 	if got := readTestInt32(t, reader); got != 0 {
 		t.Fatalf("throttle time = %d, want 0", got)
@@ -633,18 +643,22 @@ func TestBuildProduceResponseValidatesLocalPartitionDirectory(t *testing.T) {
 	}
 }
 
-func TestWriteProduceRecordsWritesOnlyValidatedPartitions(t *testing.T) {
+func TestWriteProduceRecordsWritesMultiplePartitions(t *testing.T) {
 	logDir := t.TempDir()
 	directoryID := [16]byte{2}
+	localPartition := func(id int32) partitionMetadata {
+		return partitionMetadata{
+			id:              id,
+			replicas:        []int32{1},
+			directoryIDs:    [][16]byte{directoryID},
+			hasDirectoryIDs: true,
+		}
+	}
 	metadata := map[string]topicMetadata{
 		"foo": {
 			partitions: map[int32]partitionMetadata{
-				7: {
-					id:              7,
-					replicas:        []int32{1},
-					directoryIDs:    [][16]byte{directoryID},
-					hasDirectoryIDs: true,
-				},
+				7: localPartition(7),
+				8: localPartition(8),
 			},
 		},
 	}
@@ -662,12 +676,14 @@ func TestWriteProduceRecordsWritesOnlyValidatedPartitions(t *testing.T) {
 	if offsets.highWatermark != 2 {
 		t.Fatalf("multi-record batch high watermark = %d, want 2", offsets.highWatermark)
 	}
+	secondRecordBatch := appendRecordBatch(appendMetadataRecord(nil, []byte{44}, 0))
 	topics := []produceTopicRequest{
 		{
 			name: "foo",
 			partitions: []producePartitionRequest{
 				{index: 7, records: recordBatch},
-				{index: 8, records: []byte{1, 2, 3}},
+				{index: 8, records: secondRecordBatch},
+				{index: 9, records: []byte{1, 2, 3}},
 			},
 		},
 		{
@@ -693,13 +709,97 @@ func TestWriteProduceRecordsWritesOnlyValidatedPartitions(t *testing.T) {
 	if !bytes.Equal(written, recordBatch) {
 		t.Fatalf("partition log = %x, want exact batch %x", written, recordBatch)
 	}
+	secondLogPath := filepath.Join(logDir, "foo-8", "00000000000000000000.log")
+	secondWritten, err := os.ReadFile(secondLogPath)
+	if err != nil {
+		t.Fatalf("reading second partition log: %v", err)
+	}
+	if !bytes.Equal(secondWritten, secondRecordBatch) {
+		t.Fatalf("second partition log = %x, want exact batch %x", secondWritten, secondRecordBatch)
+	}
 	for _, invalidPath := range []string{
-		filepath.Join(logDir, "foo-8", "00000000000000000000.log"),
+		filepath.Join(logDir, "foo-9", "00000000000000000000.log"),
 		filepath.Join(logDir, "missing-0", "00000000000000000000.log"),
 	} {
 		if _, err := os.Stat(invalidPath); !os.IsNotExist(err) {
 			t.Fatalf("invalid partition log %s exists or returned unexpected error: %v", invalidPath, err)
 		}
+	}
+
+	response := buildProduceResponse(
+		[4]byte{1, 2, 3, 4},
+		topics[:1],
+		metadata,
+		logDirectoryMetadata{nodeID: 1, directoryID: directoryID},
+	)
+	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
+		t.Fatalf("response message size = %d, want %d", size, len(response)-4)
+	}
+	reader := bytes.NewReader(response[4:])
+	var correlationID [4]byte
+	if _, err := io.ReadFull(reader, correlationID[:]); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(correlationID[:], []byte{1, 2, 3, 4}) {
+		t.Fatalf("response correlation ID = %x", correlationID)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("response header tags = %d, want empty", got)
+	}
+	if got := readTestCompactLength(t, reader); got != 1 {
+		t.Fatalf("topic count = %d, want 1", got)
+	}
+	if got := readTestCompactString(t, reader); got != "foo" {
+		t.Fatalf("topic name = %q, want foo", got)
+	}
+	if got := readTestCompactLength(t, reader); got != 3 {
+		t.Fatalf("partition response count = %d, want 3", got)
+	}
+	for _, expected := range []struct {
+		index     int32
+		errorCode int16
+		offset    int64
+	}{{7, 0, 0}, {8, 0, 0}, {9, 3, -1}} {
+		if got := readTestInt32(t, reader); got != expected.index {
+			t.Fatalf("partition index = %d, want %d", got, expected.index)
+		}
+		if got := readTestInt16(t, reader); got != expected.errorCode {
+			t.Fatalf("partition error code = %d, want %d", got, expected.errorCode)
+		}
+		if got := readTestInt64(t, reader); got != expected.offset {
+			t.Fatalf("partition base offset = %d, want %d", got, expected.offset)
+		}
+		if got := readTestInt64(t, reader); got != -1 {
+			t.Fatalf("log append time = %d, want -1", got)
+		}
+		logStartOffset := int64(-1)
+		if expected.errorCode == 0 {
+			logStartOffset = 0
+		}
+		if got := readTestInt64(t, reader); got != logStartOffset {
+			t.Fatalf("log start offset = %d, want %d", got, logStartOffset)
+		}
+		if got := readTestCompactLength(t, reader); got != 0 {
+			t.Fatalf("record error count = %d, want 0", got)
+		}
+		if got := readTestByte(t, reader); got != 0 {
+			t.Fatalf("error message = %d, want null", got)
+		}
+		if got := readTestByte(t, reader); got != 0 {
+			t.Fatalf("partition tags = %d, want empty", got)
+		}
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("topic tags = %d, want empty", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("throttle time = %d, want 0", got)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("response tags = %d, want empty", got)
+	}
+	if reader.Len() != 0 {
+		t.Fatalf("response has %d trailing bytes", reader.Len())
 	}
 }
 
