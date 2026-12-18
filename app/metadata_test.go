@@ -119,6 +119,14 @@ func TestReadLogDirectoryMetadata(t *testing.T) {
 	if standardUUID != wantID {
 		t.Fatalf("standard UUID = %x, want %x", standardUUID, wantID)
 	}
+
+	paddedBase64UUID, err := parseMetadataUUID(base64.URLEncoding.EncodeToString(wantID[:]))
+	if err != nil {
+		t.Fatalf("parsing padded base64 UUID: %v", err)
+	}
+	if paddedBase64UUID != wantID {
+		t.Fatalf("padded base64 UUID = %x, want %x", paddedBase64UUID, wantID)
+	}
 }
 
 func TestBuildDescribeTopicPartitionsResponseSortsTopicsAndPartitions(t *testing.T) {

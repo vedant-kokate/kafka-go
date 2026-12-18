@@ -177,7 +177,10 @@ func parseMetadataUUID(value string) ([16]byte, error) {
 		}
 	}
 
-	decoded, err := base64.RawURLEncoding.DecodeString(value)
+	decoded, err := base64.URLEncoding.DecodeString(value)
+	if err != nil {
+		decoded, err = base64.RawURLEncoding.DecodeString(value)
+	}
 	if err != nil {
 		return id, fmt.Errorf("invalid UUID encoding: %w", err)
 	}
