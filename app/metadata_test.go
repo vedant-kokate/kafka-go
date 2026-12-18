@@ -344,7 +344,10 @@ func TestReadFetchRequestAndBuildUnknownTopicResponse(t *testing.T) {
 		t.Fatalf("partition indices = %v, want [7]", request.fetchTopics[0].partitions)
 	}
 
-	response := buildFetchResponse(request.correlationID, request.fetchTopics, nil)
+	response, err := buildFetchResponse(request.correlationID, request.fetchTopics, nil, "")
+	if err != nil {
+		t.Fatalf("building unknown-topic response: %v", err)
+	}
 	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
 		t.Fatalf("message size = %d, want %d", size, len(response)-4)
 	}
@@ -427,7 +430,10 @@ func TestBuildFetchResponseForEmptyKnownPartition(t *testing.T) {
 		},
 	}
 	topics := []fetchTopicRequest{{id: topicID, partitions: []int32{0}}}
-	response := buildFetchResponse([4]byte{1, 2, 3, 4}, topics, metadata)
+	response, err := buildFetchResponse([4]byte{1, 2, 3, 4}, topics, metadata, t.TempDir())
+	if err != nil {
+		t.Fatalf("building empty-topic response: %v", err)
+	}
 
 	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
 		t.Fatalf("message size = %d, want %d", size, len(response)-4)
@@ -492,6 +498,73 @@ func TestBuildFetchResponseForEmptyKnownPartition(t *testing.T) {
 	}
 	if reader.Len() != 0 {
 		t.Fatalf("response contains %d trailing bytes", reader.Len())
+	}
+}
+
+func TestBuildFetchResponseReadsPartitionLog(t *testing.T) {
+	var topicID [16]byte
+	topicID[0] = 9
+	metadata := map[string]topicMetadata{
+		"foo": {
+			id: topicID,
+			partitions: map[int32]partitionMetadata{
+				0: {id: 0},
+			},
+		},
+	}
+	recordBatches := appendRecordBatch(appendMetadataRecord(nil, []byte{42}, 0))
+	logDir := t.TempDir()
+	partitionDir := filepath.Join(logDir, "foo-0")
+	if err := os.MkdirAll(partitionDir, 0o700); err != nil {
+		t.Fatalf("creating partition log directory: %v", err)
+	}
+	logPath := filepath.Join(partitionDir, "00000000000000000000.log")
+	if err := os.WriteFile(logPath, recordBatches, 0o600); err != nil {
+		t.Fatalf("writing partition log: %v", err)
+	}
+
+	response, err := buildFetchResponse(
+		[4]byte{1, 2, 3, 4},
+		[]fetchTopicRequest{{id: topicID, partitions: []int32{0}}},
+		metadata,
+		logDir,
+	)
+	if err != nil {
+		t.Fatalf("building response from partition log: %v", err)
+	}
+	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
+		t.Fatalf("message size = %d, want %d", size, len(response)-4)
+	}
+
+	reader := bytes.NewReader(response[4:])
+	if _, err := io.CopyN(io.Discard, reader, 4+1+4+2+4+1+16+1+4+2); err != nil {
+		t.Fatalf("reading response prefix: %v", err)
+	}
+	if got := readTestInt64(t, reader); got != 1 {
+		t.Fatalf("high watermark = %d, want 1", got)
+	}
+	if got := readTestInt64(t, reader); got != 1 {
+		t.Fatalf("last stable offset = %d, want 1", got)
+	}
+	if got := readTestInt64(t, reader); got != 0 {
+		t.Fatalf("log start offset = %d, want 0", got)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("aborted transactions = %d, want null", got)
+	}
+	if got := readTestInt32(t, reader); got != -1 {
+		t.Fatalf("preferred read replica = %d, want -1", got)
+	}
+	recordDataSize := readTestInt32(t, reader)
+	if recordDataSize != int32(len(recordBatches)) {
+		t.Fatalf("record data size = %d, want %d", recordDataSize, len(recordBatches))
+	}
+	actualRecords := make([]byte, int(recordDataSize))
+	if _, err := io.ReadFull(reader, actualRecords); err != nil {
+		t.Fatalf("reading record data: %v", err)
+	}
+	if !bytes.Equal(actualRecords, recordBatches) {
+		t.Fatalf("record data = %x, want complete log batch %x", actualRecords, recordBatches)
 	}
 }
 

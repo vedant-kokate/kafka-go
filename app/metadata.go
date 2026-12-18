@@ -26,10 +26,10 @@ type partitionMetadata struct {
 }
 
 type partitionLogData struct {
-	records         []byte
-	highWatermark   int64
+	records          []byte
+	highWatermark    int64
 	lastStableOffset int64
-	logStartOffset  int64
+	logStartOffset   int64
 }
 
 func readPartitionLog(logDir, topicName string, partition int32) (partitionLogData, error) {
