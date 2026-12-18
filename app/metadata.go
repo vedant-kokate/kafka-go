@@ -37,7 +37,7 @@ func readPartitionLog(logDir, topicName string, partition int32) (partitionLogDa
 	records, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return partitionLogData{}, nil
+			return partitionLogData{records: []byte{}}, nil
 		}
 		return partitionLogData{}, err
 	}

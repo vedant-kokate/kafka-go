@@ -351,8 +351,12 @@ func buildFetchResponse(
 			if len(records) > int(^uint32(0)>>1) {
 				return nil, fmt.Errorf("record batch data is too large")
 			}
-			response = binary.BigEndian.AppendUint32(response, uint32(len(records)))
-			response = append(response, records...)
+			if records == nil {
+				response = append(response, 0)
+			} else {
+				response = binary.AppendUvarint(response, uint64(len(records)+1))
+				response = append(response, records...)
+			}
 			response = append(response, 0)
 		}
 		response = append(response, 0)

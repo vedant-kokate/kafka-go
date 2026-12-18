@@ -405,8 +405,8 @@ func TestReadFetchRequestAndBuildUnknownTopicResponse(t *testing.T) {
 	if got := readTestInt32(t, reader); got != -1 {
 		t.Fatalf("preferred read replica = %d, want -1", got)
 	}
-	if got := readTestInt32(t, reader); got != 0 {
-		t.Fatalf("record data size = %d, want 0", got)
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("record data = %d, want null", got)
 	}
 	for _, field := range []string{"partition", "topic", "response"} {
 		if got := readTestByte(t, reader); got != 0 {
@@ -488,7 +488,7 @@ func TestBuildFetchResponseForEmptyKnownPartition(t *testing.T) {
 	if got := readTestInt32(t, reader); got != -1 {
 		t.Fatalf("preferred read replica = %d, want -1", got)
 	}
-	if got := readTestInt32(t, reader); got != 0 {
+	if got := readTestCompactLength(t, reader); got != 0 {
 		t.Fatalf("record data size = %d, want 0", got)
 	}
 	for _, field := range []string{"partition", "topic", "response"} {
@@ -555,8 +555,8 @@ func TestBuildFetchResponseReadsPartitionLog(t *testing.T) {
 	if got := readTestInt32(t, reader); got != -1 {
 		t.Fatalf("preferred read replica = %d, want -1", got)
 	}
-	recordDataSize := readTestInt32(t, reader)
-	if recordDataSize != int32(len(recordBatches)) {
+	recordDataSize := readTestCompactLength(t, reader)
+	if recordDataSize != uint64(len(recordBatches)) {
 		t.Fatalf("record data size = %d, want %d", recordDataSize, len(recordBatches))
 	}
 	actualRecords := make([]byte, int(recordDataSize))
