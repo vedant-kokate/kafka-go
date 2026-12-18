@@ -41,6 +41,12 @@ type kafkaRequest struct {
 	version       int16
 	correlationID [4]byte
 	topics        []string
+	fetchTopics   []fetchTopicRequest
+}
+
+type fetchTopicRequest struct {
+	id         [16]byte
+	partitions []int32
 }
 
 func handleRequests(conn net.Conn) error {
@@ -65,7 +71,11 @@ func handleRequests(conn net.Conn) error {
 
 		var response []byte
 		if request.apiKey == 1 {
-			response = buildFetchEmptyTopicsResponse(request.correlationID)
+			if len(request.fetchTopics) == 0 {
+				response = buildFetchEmptyTopicsResponse(request.correlationID)
+			} else {
+				response = buildFetchUnknownTopicResponse(request.correlationID, request.fetchTopics)
+			}
 		} else if request.apiKey == 75 {
 			metadata, err := loadClusterMetadata(clusterMetadataLogPath)
 			if err != nil {
@@ -112,7 +122,9 @@ func readKafkaRequest(conn net.Conn, messageSize int64) (kafkaRequest, error) {
 		}
 	}
 
-	hasHeaderTags := request.apiKey == 75 || (request.apiKey == 18 && request.version >= 3)
+	hasHeaderTags := request.apiKey == 75 ||
+		(request.apiKey == 18 && request.version >= 3) ||
+		(request.apiKey == 1 && request.version >= 12)
 	if hasHeaderTags {
 		if err := skipTaggedFields(reader); err != nil {
 			return kafkaRequest{}, fmt.Errorf("reading request header tags: %w", err)
@@ -135,11 +147,55 @@ func readKafkaRequest(conn net.Conn, messageSize int64) (kafkaRequest, error) {
 			request.topics = append(request.topics, topicName)
 		}
 	}
+	if request.apiKey == 1 && request.version >= 12 {
+		if _, err := io.CopyN(io.Discard, reader, 21); err != nil {
+			return kafkaRequest{}, fmt.Errorf("reading fetch request fields: %w", err)
+		}
+		topicCount, err := readCompactLength(reader)
+		if err != nil {
+			return kafkaRequest{}, fmt.Errorf("reading fetch topic count: %w", err)
+		}
+		for i := uint64(0); i < topicCount; i++ {
+			var topic fetchTopicRequest
+			if _, err := io.ReadFull(reader, topic.id[:]); err != nil {
+				return kafkaRequest{}, fmt.Errorf("reading fetch topic ID: %w", err)
+			}
+			partitionCount, err := readCompactLength(reader)
+			if err != nil {
+				return kafkaRequest{}, fmt.Errorf("reading fetch partition count: %w", err)
+			}
+			for j := uint64(0); j < partitionCount; j++ {
+				partitionIndex, err := readRequestInt32(reader)
+				if err != nil {
+					return kafkaRequest{}, fmt.Errorf("reading fetch partition index: %w", err)
+				}
+				if _, err := io.CopyN(io.Discard, reader, 28); err != nil {
+					return kafkaRequest{}, fmt.Errorf("reading fetch partition fields: %w", err)
+				}
+				if err := skipTaggedFields(reader); err != nil {
+					return kafkaRequest{}, fmt.Errorf("reading fetch partition tags: %w", err)
+				}
+				topic.partitions = append(topic.partitions, partitionIndex)
+			}
+			if err := skipTaggedFields(reader); err != nil {
+				return kafkaRequest{}, fmt.Errorf("reading fetch topic tags: %w", err)
+			}
+			request.fetchTopics = append(request.fetchTopics, topic)
+		}
+	}
 
 	if _, err := io.Copy(io.Discard, reader); err != nil {
 		return kafkaRequest{}, fmt.Errorf("reading remaining request data: %w", err)
 	}
 	return request, nil
+}
+
+func readRequestInt32(reader *bufio.Reader) (int32, error) {
+	var value [4]byte
+	if _, err := io.ReadFull(reader, value[:]); err != nil {
+		return 0, err
+	}
+	return int32(binary.BigEndian.Uint32(value[:])), nil
 }
 
 func readCompactLength(reader *bufio.Reader) (uint64, error) {
@@ -226,6 +282,35 @@ func buildFetchEmptyTopicsResponse(correlationID [4]byte) []byte {
 	response = binary.BigEndian.AppendUint16(response, 0)
 	response = binary.BigEndian.AppendUint32(response, 0)
 	response = append(response, 1, 0)
+	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
+	return response
+}
+
+func buildFetchUnknownTopicResponse(correlationID [4]byte, topics []fetchTopicRequest) []byte {
+	response := make([]byte, 4, 64)
+	response = append(response, correlationID[:]...)
+	response = append(response, 0)
+	response = binary.BigEndian.AppendUint32(response, 0)
+	response = binary.BigEndian.AppendUint16(response, 0)
+	response = binary.BigEndian.AppendUint32(response, 0)
+	response = binary.AppendUvarint(response, uint64(len(topics)+1))
+	for _, topic := range topics {
+		response = append(response, topic.id[:]...)
+		response = binary.AppendUvarint(response, uint64(len(topic.partitions)+1))
+		for _, partition := range topic.partitions {
+			response = binary.BigEndian.AppendUint32(response, uint32(partition))
+			response = binary.BigEndian.AppendUint16(response, 100)
+			response = binary.BigEndian.AppendUint64(response, 0)
+			response = binary.BigEndian.AppendUint64(response, ^uint64(0))
+			response = binary.BigEndian.AppendUint64(response, ^uint64(0))
+			response = append(response, 0)
+			response = binary.BigEndian.AppendUint32(response, ^uint32(0))
+			response = binary.BigEndian.AppendUint32(response, 0)
+			response = append(response, 0)
+		}
+		response = append(response, 0)
+	}
+	response = append(response, 0)
 	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
 	return response
 }

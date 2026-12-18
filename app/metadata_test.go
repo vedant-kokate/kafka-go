@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -300,6 +301,120 @@ func TestBuildFetchEmptyTopicsResponse(t *testing.T) {
 	}
 }
 
+func TestReadFetchRequestAndBuildUnknownTopicResponse(t *testing.T) {
+	var topicID [16]byte
+	for i := range topicID {
+		topicID[i] = byte(i + 1)
+	}
+	requestPayload := []byte{0, 1, 0, 16, 1, 2, 3, 4, 0xff, 0xff, 0}
+	requestPayload = append(requestPayload, make([]byte, 21)...)
+	requestPayload = append(requestPayload, 2)
+	requestPayload = append(requestPayload, topicID[:]...)
+	requestPayload = append(requestPayload, 2)
+	requestPayload = binary.BigEndian.AppendUint32(requestPayload, 7)
+	requestPayload = append(requestPayload, make([]byte, 28)...)
+	requestPayload = append(requestPayload, 0, 0, 1, 1, 0)
+
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := clientConn.Write(requestPayload)
+		writeDone <- err
+	}()
+
+	request, err := readKafkaRequest(serverConn, int64(len(requestPayload)))
+	if err != nil {
+		t.Fatalf("reading fetch request: %v", err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("writing fetch request: %v", err)
+	}
+	if request.apiKey != 1 || request.version != 16 {
+		t.Fatalf("request key/version = %d/%d, want 1/16", request.apiKey, request.version)
+	}
+	if request.correlationID != [4]byte{1, 2, 3, 4} {
+		t.Fatalf("correlation ID = %x", request.correlationID)
+	}
+	if len(request.fetchTopics) != 1 || request.fetchTopics[0].id != topicID {
+		t.Fatalf("fetch topics = %+v, want topic ID %x", request.fetchTopics, topicID)
+	}
+	if !reflect.DeepEqual(request.fetchTopics[0].partitions, []int32{7}) {
+		t.Fatalf("partition indices = %v, want [7]", request.fetchTopics[0].partitions)
+	}
+
+	response := buildFetchUnknownTopicResponse(request.correlationID, request.fetchTopics)
+	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
+		t.Fatalf("message size = %d, want %d", size, len(response)-4)
+	}
+	reader := bytes.NewReader(response[4:])
+	correlationID := make([]byte, 4)
+	if _, err := io.ReadFull(reader, correlationID); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(correlationID, []byte{1, 2, 3, 4}) {
+		t.Fatalf("correlation ID = %x", correlationID)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("response header tags = %d, want empty", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("throttle time = %d, want 0", got)
+	}
+	if got := readTestInt16(t, reader); got != 0 {
+		t.Fatalf("top-level error code = %d, want 0", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("session ID = %d, want 0", got)
+	}
+	if got := readTestCompactLength(t, reader); got != 1 {
+		t.Fatalf("response topic count = %d, want 1", got)
+	}
+	var responseTopicID [16]byte
+	if _, err := io.ReadFull(reader, responseTopicID[:]); err != nil {
+		t.Fatal(err)
+	}
+	if responseTopicID != topicID {
+		t.Fatalf("response topic ID = %x, want %x", responseTopicID, topicID)
+	}
+	if got := readTestCompactLength(t, reader); got != 1 {
+		t.Fatalf("response partition count = %d, want 1", got)
+	}
+	if got := readTestInt32(t, reader); got != 7 {
+		t.Fatalf("response partition index = %d, want 7", got)
+	}
+	if got := readTestInt16(t, reader); got != 100 {
+		t.Fatalf("partition error code = %d, want UNKNOWN_TOPIC_ID (100)", got)
+	}
+	if got := readTestInt64(t, reader); got != 0 {
+		t.Fatalf("high watermark = %d, want 0", got)
+	}
+	if got := readTestInt64(t, reader); got != -1 {
+		t.Fatalf("last stable offset = %d, want -1", got)
+	}
+	if got := readTestInt64(t, reader); got != -1 {
+		t.Fatalf("log start offset = %d, want -1", got)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("aborted transactions = %d, want null", got)
+	}
+	if got := readTestInt32(t, reader); got != -1 {
+		t.Fatalf("preferred read replica = %d, want -1", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("record data size = %d, want 0", got)
+	}
+	for _, field := range []string{"partition", "topic", "response"} {
+		if got := readTestByte(t, reader); got != 0 {
+			t.Fatalf("%s tags = %d, want empty", field, got)
+		}
+	}
+	if reader.Len() != 0 {
+		t.Fatalf("response contains %d trailing bytes", reader.Len())
+	}
+}
+
 func readTestByte(t *testing.T, reader *bytes.Reader) byte {
 	t.Helper()
 	value, err := reader.ReadByte()
@@ -325,6 +440,15 @@ func readTestInt32(t *testing.T, reader *bytes.Reader) int32 {
 		t.Fatal(err)
 	}
 	return int32(binary.BigEndian.Uint32(value[:]))
+}
+
+func readTestInt64(t *testing.T, reader *bytes.Reader) int64 {
+	t.Helper()
+	var value [8]byte
+	if _, err := io.ReadFull(reader, value[:]); err != nil {
+		t.Fatal(err)
+	}
+	return int64(binary.BigEndian.Uint64(value[:]))
 }
 
 func readTestCompactLength(t *testing.T, reader *bytes.Reader) uint64 {
