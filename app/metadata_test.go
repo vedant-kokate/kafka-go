@@ -344,7 +344,7 @@ func TestReadFetchRequestAndBuildUnknownTopicResponse(t *testing.T) {
 		t.Fatalf("partition indices = %v, want [7]", request.fetchTopics[0].partitions)
 	}
 
-	response := buildFetchUnknownTopicResponse(request.correlationID, request.fetchTopics)
+	response := buildFetchResponse(request.correlationID, request.fetchTopics, nil)
 	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
 		t.Fatalf("message size = %d, want %d", size, len(response)-4)
 	}
@@ -395,6 +395,86 @@ func TestReadFetchRequestAndBuildUnknownTopicResponse(t *testing.T) {
 	}
 	if got := readTestInt64(t, reader); got != -1 {
 		t.Fatalf("log start offset = %d, want -1", got)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("aborted transactions = %d, want null", got)
+	}
+	if got := readTestInt32(t, reader); got != -1 {
+		t.Fatalf("preferred read replica = %d, want -1", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("record data size = %d, want 0", got)
+	}
+	for _, field := range []string{"partition", "topic", "response"} {
+		if got := readTestByte(t, reader); got != 0 {
+			t.Fatalf("%s tags = %d, want empty", field, got)
+		}
+	}
+	if reader.Len() != 0 {
+		t.Fatalf("response contains %d trailing bytes", reader.Len())
+	}
+}
+
+func TestBuildFetchResponseForEmptyKnownPartition(t *testing.T) {
+	var topicID [16]byte
+	topicID[0] = 9
+	metadata := map[string]topicMetadata{
+		"empty": {
+			id: topicID,
+			partitions: map[int32]partitionMetadata{
+				0: {id: 0},
+			},
+		},
+	}
+	topics := []fetchTopicRequest{{id: topicID, partitions: []int32{0}}}
+	response := buildFetchResponse([4]byte{1, 2, 3, 4}, topics, metadata)
+
+	if size := binary.BigEndian.Uint32(response[:4]); size != uint32(len(response)-4) {
+		t.Fatalf("message size = %d, want %d", size, len(response)-4)
+	}
+	reader := bytes.NewReader(response[4:])
+	correlationID := make([]byte, 4)
+	if _, err := io.ReadFull(reader, correlationID); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(correlationID, []byte{1, 2, 3, 4}) {
+		t.Fatalf("correlation ID = %x", correlationID)
+	}
+	if got := readTestByte(t, reader); got != 0 {
+		t.Fatalf("response header tags = %d, want empty", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("throttle time = %d, want 0", got)
+	}
+	if got := readTestInt16(t, reader); got != 0 {
+		t.Fatalf("top-level error code = %d, want 0", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("session ID = %d, want 0", got)
+	}
+	if got := readTestCompactLength(t, reader); got != 1 {
+		t.Fatalf("topic count = %d, want 1", got)
+	}
+	var responseTopicID [16]byte
+	if _, err := io.ReadFull(reader, responseTopicID[:]); err != nil {
+		t.Fatal(err)
+	}
+	if responseTopicID != topicID {
+		t.Fatalf("topic ID = %x, want %x", responseTopicID, topicID)
+	}
+	if got := readTestCompactLength(t, reader); got != 1 {
+		t.Fatalf("partition count = %d, want 1", got)
+	}
+	if got := readTestInt32(t, reader); got != 0 {
+		t.Fatalf("partition index = %d, want 0", got)
+	}
+	if got := readTestInt16(t, reader); got != 0 {
+		t.Fatalf("partition error code = %d, want 0", got)
+	}
+	for _, field := range []string{"high watermark", "last stable offset", "log start offset"} {
+		if got := readTestInt64(t, reader); got != 0 {
+			t.Fatalf("%s = %d, want 0", field, got)
+		}
 	}
 	if got := readTestByte(t, reader); got != 0 {
 		t.Fatalf("aborted transactions = %d, want null", got)

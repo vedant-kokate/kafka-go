@@ -74,7 +74,11 @@ func handleRequests(conn net.Conn) error {
 			if len(request.fetchTopics) == 0 {
 				response = buildFetchEmptyTopicsResponse(request.correlationID)
 			} else {
-				response = buildFetchUnknownTopicResponse(request.correlationID, request.fetchTopics)
+				metadata, err := loadClusterMetadata(clusterMetadataLogPath)
+				if err != nil {
+					return fmt.Errorf("loading cluster metadata: %w", err)
+				}
+				response = buildFetchResponse(request.correlationID, request.fetchTopics, metadata)
 			}
 		} else if request.apiKey == 75 {
 			metadata, err := loadClusterMetadata(clusterMetadataLogPath)
@@ -286,7 +290,11 @@ func buildFetchEmptyTopicsResponse(correlationID [4]byte) []byte {
 	return response
 }
 
-func buildFetchUnknownTopicResponse(correlationID [4]byte, topics []fetchTopicRequest) []byte {
+func buildFetchResponse(
+	correlationID [4]byte,
+	topics []fetchTopicRequest,
+	metadata map[string]topicMetadata,
+) []byte {
 	response := make([]byte, 4, 64)
 	response = append(response, correlationID[:]...)
 	response = append(response, 0)
@@ -297,12 +305,26 @@ func buildFetchUnknownTopicResponse(correlationID [4]byte, topics []fetchTopicRe
 	for _, topic := range topics {
 		response = append(response, topic.id[:]...)
 		response = binary.AppendUvarint(response, uint64(len(topic.partitions)+1))
+		topicInfo, topicExists := topicMetadataByID(metadata, topic.id)
 		for _, partition := range topic.partitions {
+			_, partitionExists := topicInfo.partitions[partition]
+			errorCode := int16(0)
+			lastStableOffset := int64(0)
+			logStartOffset := int64(0)
+			if !topicExists {
+				errorCode = 100
+				lastStableOffset = -1
+				logStartOffset = -1
+			} else if !partitionExists {
+				errorCode = 3
+				lastStableOffset = -1
+				logStartOffset = -1
+			}
 			response = binary.BigEndian.AppendUint32(response, uint32(partition))
-			response = binary.BigEndian.AppendUint16(response, 100)
+			response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
 			response = binary.BigEndian.AppendUint64(response, 0)
-			response = binary.BigEndian.AppendUint64(response, ^uint64(0))
-			response = binary.BigEndian.AppendUint64(response, ^uint64(0))
+			response = binary.BigEndian.AppendUint64(response, uint64(lastStableOffset))
+			response = binary.BigEndian.AppendUint64(response, uint64(logStartOffset))
 			response = append(response, 0)
 			response = binary.BigEndian.AppendUint32(response, ^uint32(0))
 			response = binary.BigEndian.AppendUint32(response, 0)
@@ -313,4 +335,13 @@ func buildFetchUnknownTopicResponse(correlationID [4]byte, topics []fetchTopicRe
 	response = append(response, 0)
 	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
 	return response
+}
+
+func topicMetadataByID(metadata map[string]topicMetadata, id [16]byte) (topicMetadata, bool) {
+	for _, topic := range metadata {
+		if topic.id == id {
+			return topic, true
+		}
+	}
+	return topicMetadata{}, false
 }
