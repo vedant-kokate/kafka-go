@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 )
 
@@ -22,6 +23,59 @@ type partitionMetadata struct {
 	leaderEpoch int32
 	replicas    []int32
 	isr         []int32
+}
+
+type partitionLogData struct {
+	records         []byte
+	highWatermark   int64
+	lastStableOffset int64
+	logStartOffset  int64
+}
+
+func readPartitionLog(logDir, topicName string, partition int32) (partitionLogData, error) {
+	path := filepath.Join(logDir, fmt.Sprintf("%s-%d", topicName, partition), "00000000000000000000.log")
+	records, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return partitionLogData{}, nil
+		}
+		return partitionLogData{}, err
+	}
+
+	offsets, err := readRecordBatchOffsets(records)
+	if err != nil {
+		return partitionLogData{}, err
+	}
+	offsets.records = records
+	return offsets, nil
+}
+
+func readRecordBatchOffsets(records []byte) (partitionLogData, error) {
+	var offsets partitionLogData
+	for position := 0; position < len(records); {
+		if len(records)-position < 27 {
+			return partitionLogData{}, fmt.Errorf("truncated record batch")
+		}
+		baseOffset := int64(binary.BigEndian.Uint64(records[position : position+8]))
+		batchLength := int64(int32(binary.BigEndian.Uint32(records[position+8 : position+12])))
+		if batchLength < 49 || batchLength > int64(len(records)-position-12) {
+			return partitionLogData{}, fmt.Errorf("invalid record batch length: %d", batchLength)
+		}
+		if records[position+16] != 2 {
+			return partitionLogData{}, fmt.Errorf("unsupported record batch magic: %d", records[position+16])
+		}
+		lastOffsetDelta := int64(int32(binary.BigEndian.Uint32(records[position+23 : position+27])))
+		endOffset := baseOffset + lastOffsetDelta + 1
+		if position == 0 {
+			offsets.logStartOffset = baseOffset
+		}
+		if endOffset > offsets.highWatermark {
+			offsets.highWatermark = endOffset
+		}
+		position += 12 + int(batchLength)
+	}
+	offsets.lastStableOffset = offsets.highWatermark
+	return offsets, nil
 }
 
 func loadClusterMetadata(path string) (map[string]topicMetadata, error) {

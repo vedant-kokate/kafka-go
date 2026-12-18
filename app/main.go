@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 )
 
 func main() {
@@ -78,7 +79,15 @@ func handleRequests(conn net.Conn) error {
 				if err != nil {
 					return fmt.Errorf("loading cluster metadata: %w", err)
 				}
-				response = buildFetchResponse(request.correlationID, request.fetchTopics, metadata)
+				response, err = buildFetchResponse(
+					request.correlationID,
+					request.fetchTopics,
+					metadata,
+					filepath.Dir(filepath.Dir(clusterMetadataLogPath)),
+				)
+				if err != nil {
+					return fmt.Errorf("building fetch response: %w", err)
+				}
 			}
 		} else if request.apiKey == 75 {
 			metadata, err := loadClusterMetadata(clusterMetadataLogPath)
@@ -294,7 +303,8 @@ func buildFetchResponse(
 	correlationID [4]byte,
 	topics []fetchTopicRequest,
 	metadata map[string]topicMetadata,
-) []byte {
+	logDir string,
+) ([]byte, error) {
 	response := make([]byte, 4, 64)
 	response = append(response, correlationID[:]...)
 	response = append(response, 0)
@@ -305,12 +315,14 @@ func buildFetchResponse(
 	for _, topic := range topics {
 		response = append(response, topic.id[:]...)
 		response = binary.AppendUvarint(response, uint64(len(topic.partitions)+1))
-		topicInfo, topicExists := topicMetadataByID(metadata, topic.id)
+		topicName, topicInfo, topicExists := topicMetadataByID(metadata, topic.id)
 		for _, partition := range topic.partitions {
 			_, partitionExists := topicInfo.partitions[partition]
 			errorCode := int16(0)
 			lastStableOffset := int64(0)
 			logStartOffset := int64(0)
+			var records []byte
+			highWatermark := int64(0)
 			if !topicExists {
 				errorCode = 100
 				lastStableOffset = -1
@@ -319,29 +331,42 @@ func buildFetchResponse(
 				errorCode = 3
 				lastStableOffset = -1
 				logStartOffset = -1
+			} else {
+				logData, err := readPartitionLog(logDir, topicName, partition)
+				if err != nil {
+					return nil, fmt.Errorf("reading topic %q partition %d: %w", topicName, partition, err)
+				}
+				records = logData.records
+				highWatermark = logData.highWatermark
+				lastStableOffset = logData.lastStableOffset
+				logStartOffset = logData.logStartOffset
 			}
 			response = binary.BigEndian.AppendUint32(response, uint32(partition))
 			response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
-			response = binary.BigEndian.AppendUint64(response, 0)
+			response = binary.BigEndian.AppendUint64(response, uint64(highWatermark))
 			response = binary.BigEndian.AppendUint64(response, uint64(lastStableOffset))
 			response = binary.BigEndian.AppendUint64(response, uint64(logStartOffset))
 			response = append(response, 0)
 			response = binary.BigEndian.AppendUint32(response, ^uint32(0))
-			response = binary.BigEndian.AppendUint32(response, 0)
+			if len(records) > int(^uint32(0)>>1) {
+				return nil, fmt.Errorf("record batch data is too large")
+			}
+			response = binary.BigEndian.AppendUint32(response, uint32(len(records)))
+			response = append(response, records...)
 			response = append(response, 0)
 		}
 		response = append(response, 0)
 	}
 	response = append(response, 0)
 	binary.BigEndian.PutUint32(response[:4], uint32(len(response)-4))
-	return response
+	return response, nil
 }
 
-func topicMetadataByID(metadata map[string]topicMetadata, id [16]byte) (topicMetadata, bool) {
-	for _, topic := range metadata {
+func topicMetadataByID(metadata map[string]topicMetadata, id [16]byte) (string, topicMetadata, bool) {
+	for name, topic := range metadata {
 		if topic.id == id {
-			return topic, true
+			return name, topic, true
 		}
 	}
-	return topicMetadata{}, false
+	return "", topicMetadata{}, false
 }
