@@ -1,5 +1,3 @@
-[![progress-banner](https://backend.codecrafters.io/progress/kafka/664465a8-0830-4de9-8099-c67c761080e7)](https://app.codecrafters.io/users/vedant-kokate?r=2qF)
-
 # Kafka broker in Go
 
 A small Kafka broker written from scratch in Go, in about 1,200 lines, using only the standard library. It speaks the Kafka wire protocol over TCP on port 9092. It answers ApiVersions, DescribeTopicPartitions, Fetch and Produce requests. Topics and partitions come from a KRaft cluster metadata log, and records are stored in on-disk partition logs.
@@ -80,3 +78,5 @@ go test ./...
 ```
 
 The broker was also tested against CodeCrafters' tester with `codecrafters submit`.
+
+[![progress-banner](https://backend.codecrafters.io/progress/kafka/664465a8-0830-4de9-8099-c67c761080e7)](https://app.codecrafters.io/users/vedant-kokate?r=2qF)
